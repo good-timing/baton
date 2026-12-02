@@ -18,7 +18,9 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   caller. Any other caller gets no `user_goal`, report tool or overlay, and
   none of their requests sends an event. Baton is also off until settings are
   read and when matching fails, and it adds nothing to the server
-  instructions for any caller. Without `default_off` nothing changes. The
+  instructions for any caller. The report tool is never registered on the
+  vendor's server: Baton adds it to a matched caller's tool list. Without
+  `default_off` nothing changes. The
   library API (`Client`, `AsyncClient`) does not have it.
 
 ## 1.3.6: a call end too large to send arrives without its result

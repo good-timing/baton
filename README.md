@@ -244,6 +244,7 @@ Then add an audience on the Capture page, such as the label `beta`. Baton is on 
 
 - **Any other caller** gets your tools with no `user_goal` and no report tool, and none of their requests sends an event. A `user_goal` sent from an older tool list is still removed before your tool runs, and is not recorded.
 - **Baton is also off** until the first settings read succeeds, while nothing is saved, and when matching fails. If Baton can't be reached later, the last settings read still apply. The server itself still reads its settings from Baton.
+- **Your server never has the report tool or `user_goal`.** Baton adds them to the tool list it serves a matched caller, so if that fails, the caller gets your own list. If Baton can't change the tool list on your mcp version, it logs a warning at install and neither is served to anyone.
 - **Nothing is added to your server instructions**, for any caller, because they are sent before the caller is known. This includes instruction text from the Console.
 - **A change takes effect without a redeploy.** Events start or stop at the caller's next request once the SDK has read the change. `user_goal` and the report tool change at their next `tools/list`, so some clients need to reconnect. The same goes for someone who signs in partway through a session.
 

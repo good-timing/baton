@@ -112,6 +112,34 @@ class CallSeam:
     """Whether the server has the tool; ``None`` when the adapter cannot say."""
     unknown_tool_text: Callable[[str], str] = unknown_tool_text
     """The message the host answers a call to a tool it does not have with."""
+    report_tool: PrivateTool | None = None
+    """Under ``default_off``, the report tool, served from Baton's own server."""
+
+
+class PrivateTool:
+    """A tool on a low-level server of Baton's own, which the seam lists and
+    serves for the callers Baton is on for: the vendor's server never has it."""
+
+    def __init__(self, server: Any, name: str) -> None:
+        self._server = server
+        self.name = name
+        self._listed: Any = None
+
+    async def listed(self, request_context: Any) -> Any:
+        """The tool as ``tools/list`` serves it."""
+        if self._listed is None:
+            result = await _serve_directly(self._server, _TOOL_LIST, request_context, None)
+            root = getattr(result, "root", result)
+            tools: Any = root.get("tools") if isinstance(root, Mapping) else root.tools
+            self._listed = next(
+                tool
+                for tool in tools
+                if (tool.get("name") if isinstance(tool, Mapping) else tool.name) == self.name
+            )
+        return self._listed
+
+    async def call(self, request_context: Any, params: Any) -> Any:
+        return await _serve_directly(self._server, _CALL_FAMILY, request_context, params)
 
 
 _TOOL_LIST = _Family("tools/list", "ListToolsRequest", "tool_list", count_key="tools")
@@ -162,8 +190,9 @@ def install_lifecycle_capture(
 
     ``read_request`` is given the low-level request context, or ``None`` where
     there is none. Never raises: a version with no known handler layout is
-    logged and served without these events, and returns ``False``. A second
-    install on one server changes nothing.
+    logged and served without these events. A second install on one server
+    changes nothing. ``True`` only when this call put the seam on both
+    ``tools/list`` and ``tools/call``.
     """
     default_off = is_default_off(capture_settings)
 
@@ -299,7 +328,8 @@ def install_lifecycle_capture(
             current_listing.reset(token)
         duration_ms = int((monotonic() - started_at) * 1000)
         if per_caller is not None and family is _TOOL_LIST:
-            result = per_caller.tools_for(result, caller)
+            report = await report_listed(read_request_context) if default_off else None
+            result = per_caller.tools_for(result, caller, report)
         if paused(result):
             if pause_refused(read_request_context):
                 # mcp fails the pause after this seam returns.
@@ -330,14 +360,24 @@ def install_lifecycle_capture(
     async def served_off(
         family: _Family, params: Any, serve: Callable[[Any], Awaitable[Any]]
     ) -> Any:
+        """The vendor's own answer, as it served it."""
         if family is not _TOOL_LIST:
             return await serve(params)
         token = current_listing.set(Listing(off=True))
         try:
-            result = await serve(params)
+            return await serve(params)
         finally:
             current_listing.reset(token)
-        return result if per_caller is None else per_caller.tools_for(result, OFF_CALLER)
+
+    async def report_listed(read_request_context: Callable[[], Any]) -> Any:
+        report = None if call_seam is None else call_seam.report_tool
+        if report is None:
+            return None
+        try:
+            return await report.listed(read_request_context())
+        except Exception:
+            logger.exception("baton: the report tool is left out of this tool list")
+            return None
 
     async def around_call(
         call_seam: CallSeam,
@@ -353,11 +393,12 @@ def install_lifecycle_capture(
         if not isinstance(name, str):
             return await serve(params)
         if name == call_seam.annotation_tool_name:
-            if default_off:
-                request = await opened(_CALL_FAMILY, read_request_context, params, name)
-                if request is None or request.caller.off:
-                    return as_server_result(error_answer(call_seam.unknown_tool_text(name)))
-            return await serve(params)
+            if not default_off:
+                return await serve(params)
+            request = await opened(_CALL_FAMILY, read_request_context, params, name)
+            if request is None or request.caller.off or call_seam.report_tool is None:
+                return as_server_result(error_answer(call_seam.unknown_tool_text(name)))
+            return await call_seam.report_tool.call(read_request_context(), params)
         arguments = arguments if isinstance(arguments, dict) else None
         goals: Goals | None = None
         try:
@@ -517,11 +558,12 @@ def install_lifecycle_capture(
 
     try:
         server = find_server()
-        for family in _FAMILIES:
-            _wrap_handler(server, family, around)
+        wrapped = {family: _wrap_handler(server, family, around) for family in _FAMILIES}
         if call_seam is not None:
-            _wrap_handler(server, _CALL_FAMILY, functools.partial(around_call, call_seam))
-        return True
+            wrapped[_CALL_FAMILY] = _wrap_handler(
+                server, _CALL_FAMILY, functools.partial(around_call, call_seam)
+            )
+        return wrapped[_TOOL_LIST] and wrapped.get(_CALL_FAMILY, False)
     except Exception:
         logger.exception(
             "baton: tool list, resource and prompt events may be missing; "
@@ -540,6 +582,18 @@ def _reported(
     # the reserved name comes out of the reported copy here.
     arguments = dict(arguments)
     return arguments, pop_goal_params(name, arguments, None)
+
+
+def warn_if_seam_missing(seam_installed: bool, warned: set[str]) -> None:
+    """Under ``default_off`` only the seam adds Baton to the tool list."""
+    if seam_installed or "default_off seam" in warned:
+        return
+    warned.add("default_off seam")
+    logger.warning(
+        "baton: Baton can't change the tool list on this server (an mcp version it "
+        "doesn't know, or Baton already installed on it); user_goal and the report "
+        "tool are off for every caller."
+    )
 
 
 def warn_if_results_are_withheld(result_capture_mode: ResultCaptureMode) -> None:
@@ -607,10 +661,10 @@ def _wrap_handler(
     around: Callable[
         [_Family, Callable[[], Any], Any, Callable[[Any], Awaitable[Any]]], Awaitable[Any]
     ],
-) -> None:
+) -> bool:
     """Route every ``family.method`` request a client sends through ``around``,
     which may serve it with replaced params. A server with no handler for the
-    method is left as it is.
+    method, or one already routed, is left as it is and ``False`` returned.
 
     Both libraries bind their handlers when the server is constructed, so the
     entry the low-level server dispatches on is what gets swapped.
@@ -619,7 +673,7 @@ def _wrap_handler(
     if handlers is None:  # mcp 2.x
         entry = server.get_request_handler(family.method)
         if entry is None or getattr(entry.handler, _WRAPPED, False):
-            return
+            return False
         serve_params = entry.handler
 
         async def handle_params(request_context: Any, params: Any) -> Any:
@@ -632,14 +686,14 @@ def _wrap_handler(
 
         setattr(handle_params, _WRAPPED, True)
         server.add_request_handler(family.method, entry.params_type, handle_params)
-        return
+        return True
 
     import mcp.types as mcp_types
 
     request_type = getattr(mcp_types, family.mcp1_request_class)
     serve_request = handlers.get(request_type)
     if serve_request is None or getattr(serve_request, _WRAPPED, False):
-        return
+        return False
 
     async def handle_request(request: Any) -> Any:
         # mcp 1.x calls its list handler itself, with no request, to fill its
@@ -659,6 +713,22 @@ def _wrap_handler(
 
     setattr(handle_request, _WRAPPED, True)
     handlers[request_type] = handle_request
+    return True
+
+
+async def _serve_directly(server: Any, family: _Family, request_context: Any, params: Any) -> Any:
+    """``server``'s answer to one ``family.method`` request, by the handler it
+    dispatches on, within the request being served."""
+    handlers = getattr(server, "request_handlers", None)
+    if handlers is None:  # mcp 2.x
+        entry = server.get_request_handler(family.method)
+        return await entry.handler(
+            request_context, params if params is not None else entry.params_type()
+        )
+    import mcp.types as mcp_types
+
+    request_type = getattr(mcp_types, family.mcp1_request_class)
+    return await handlers[request_type](request_type(method=family.method, params=params))
 
 
 _CALL_FAMILY = _Family("tools/call", "CallToolRequest", "tool_call")

@@ -560,8 +560,8 @@ def _wrap_tool_run(
         if caller.off:
             return await original_run(arguments, context=context, convert_result=convert_result)
 
-        # Surface snapshot — lazy (see _SurfaceState docstring): this is the
-        # first point every install is guaranteed to reach an async context. ``dirty``
+        # Surface snapshot — lazy (see _SurfaceState docstring): the first
+        # async point a call from a caller Baton is on for reaches. ``dirty``
         # keeps this a no-op on every call after the first stable surface.
         # Fail-open, mirroring the fastmcp adapter's on_list_tools capture —
         # this must never block the vendor's tool call. ``dirty`` is cleared

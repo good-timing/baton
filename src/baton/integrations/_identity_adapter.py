@@ -366,9 +366,10 @@ def with_settings(
     candidate: str | None = None,
     task: str | None = None,
 ) -> ResolvedCaller:
-    """``caller`` with the capture settings its audience runs under. Never
-    raises: a failure leaves this config's values, or Baton off under
-    ``default_off``."""
+    """``caller`` with the capture settings it runs under: its audience's, or,
+    under ``default_off``, Baton off unless an audience other than Everyone
+    matches. Never raises: a failure leaves this config's values, or Baton off
+    under ``default_off``."""
     if settings is None:
         return caller
     try:

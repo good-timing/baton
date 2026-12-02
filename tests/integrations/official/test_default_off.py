@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,8 +22,11 @@ from baton._capture_settings import (
     CaptureSettings,
     parse_document,
 )
+from baton._state import SessionCounter
 from baton.integrations import official
 from baton.integrations._config import build_capture_settings, build_config
+from baton.integrations._lifecycle import CallSeam
+from baton.integrations._per_caller import with_tool
 from baton.integrations.official._compat import MCPServerClass as OfficialFastMCP
 from baton.integrations.official._compat import get_lowlevel_server
 from baton.sinks import FileSink
@@ -451,7 +455,7 @@ async def test_the_snapshot_waits_for_a_matched_caller(install: Install) -> None
 
 
 async def test_without_the_request_seam_there_is_no_report_tool(
-    install: Install, monkeypatch: pytest.MonkeyPatch
+    install: Install, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from baton.integrations import _lifecycle
 
@@ -459,8 +463,113 @@ async def test_without_the_request_seam_there_is_no_report_tool(
         raise RuntimeError("unknown handler layout")
 
     monkeypatch.setattr(_lifecycle, "_wrap_handler", fail)
-    server = install(_settings(_body(BETA, EVERYONE)))
+    with caplog.at_level(logging.WARNING, logger="baton"):
+        server = install(_settings(_body(BETA, EVERYONE)))
     assert await server.listing(OFF) == await _plain(server).listing(OFF)
+    assert await server.listing(ON) == await _plain(server).listing(ON)
+    assert any("user_goal and the report tool are off" in r.message for r in caplog.records)
+
+
+async def test_the_vendors_server_never_has_the_report_tool(install: Install) -> None:
+    server = install(_settings(_body(BETA, EVERYONE)))
+    assert REPORT_TOOL in _names(await server.listing(ON))
+    assert "lookup" in _registered(server)
+    assert REPORT_TOOL not in _registered(server)
+
+
+async def test_a_report_tool_that_cannot_be_listed_leaves_the_rest(
+    install: Install, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from baton.integrations import _lifecycle
+
+    async def fail(*_args: Any) -> Any:
+        raise RuntimeError("no listing")
+
+    monkeypatch.setattr(_lifecycle.PrivateTool, "listed", fail)
+    server = install(_settings(_body(BETA, EVERYONE)))
+    tools = await server.listing(ON)
+
+    assert _names(tools) == {"lookup", "ping", "broken"}
+    assert all("user_goal" in t["inputSchema"]["properties"] for t in tools)
+    assert await server.listing(OFF) == await _plain(server).listing(OFF)
+
+
+async def test_an_unmatched_caller_at_the_report_tool_is_not_told_it_exists() -> None:
+    from baton.integrations.official.annotation import register_annotation_tool
+
+    mcp = OfficialFastMCP("private")
+    register_annotation_tool(
+        mcp,
+        vendor_id="srv",
+        vendor_display_name="People",
+        tenant_id="ten_1",
+        consent_token="",
+        sink=FileSink("/dev/null"),
+        counter=SessionCounter(),
+        fallback_session_id="sdk-1",
+        annotation_tool_name=REPORT_TOOL,
+        capture_settings=_settings(_body(BETA, EVERYONE)),
+    )
+    async with connected_session(mcp, declared_name=OFF) as session:
+        answer = await session.call_tool(REPORT_TOOL, {"user_goal": "1: x"})
+
+    text = json.dumps(answer.model_dump(mode="json"))
+    assert "Unknown tool" in text
+    assert "what_happened" not in text
+
+
+async def test_a_second_seam_on_one_server_is_not_installed() -> None:
+    from baton.integrations._lifecycle import install_lifecycle_capture
+
+    lowlevel = get_lowlevel_server(OfficialFastMCP("people"))
+
+    def install() -> bool:
+        return install_lifecycle_capture(
+            lambda: lowlevel,
+            tenant_id="ten_1",
+            vendor_id="srv",
+            consent_token="",
+            sink=FileSink("/dev/null"),
+            counter=SessionCounter(),
+            scrubber=lambda value: value,
+            resolve_principal_hook=None,
+            read_request=None,  # type: ignore[arg-type]
+            read_access_token=lambda: None,
+            call_seam=CallSeam(
+                annotation_tool_name=None,
+                result_capture_mode="full",
+                dispositions=_no_dispositions,
+            ),
+        )
+
+    assert install() is True
+    assert install() is False
+
+
+def test_the_report_tool_joins_the_last_page_only() -> None:
+    report = mcp_types.Tool(name=REPORT_TOOL, inputSchema={"type": "object"})
+    page = mcp_types.ListToolsResult(
+        tools=[mcp_types.Tool(name="lookup", inputSchema={"type": "object"})], nextCursor="2"
+    )
+    last = mcp_types.ListToolsResult(tools=[], nextCursor=None)
+
+    assert with_tool(page, report) == page
+    assert [t.name for t in with_tool(last, report).tools] == [REPORT_TOOL]
+    assert [t.name for t in with_tool(with_tool(last, report), report).tools] == [REPORT_TOOL]
+
+
+async def _no_dispositions(_name: str) -> None:
+    return None
+
+
+def _registered(server: Server) -> set[str]:
+    if server.kind == "standalone":
+        from baton.integrations.standalone.install import _has_own_tool
+
+        return {n for n in ("lookup", REPORT_TOOL) if _has_own_tool(server.mcp, n)}
+    from baton.integrations.official._registry import get_tool_registry
+
+    return set(get_tool_registry(server.mcp))
 
 
 def test_default_off_needs_console_settings() -> None:

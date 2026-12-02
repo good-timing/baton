@@ -157,7 +157,9 @@ class BatonMiddleware(Middleware):
         context: MiddlewareContext[ListToolsRequest],
         call_next: CallNext[ListToolsRequest, Sequence[Tool]],
     ) -> Sequence[Tool]:
-        """Inject ``user_goal`` into every wrapped tool's schema.
+        """Inject ``user_goal`` into every wrapped tool's schema. Under
+        ``default_off`` the list is returned as the vendor's, and the request
+        seam adds ``user_goal`` for a caller Baton is on for.
 
         Runs on the vendor-true tool list returned by the server; each tool's
         input schema gains the ``user_goal`` string, listed as required under

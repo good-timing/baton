@@ -22,7 +22,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
-from baton._capture_settings import CaptureSettings, overlay_changes
+from baton._capture_settings import CaptureSettings, is_default_off, overlay_changes
 from baton._state import SessionCounter
 from baton.events import AnnotationEvent
 from baton.integrations._annotation_name import derive_annotation_tool_name
@@ -94,7 +94,12 @@ def register_annotation_tool(
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # Refused in code, not by a required schema field: that makes agents invent a problem.
-        if not is_report(what_happened) and not overlay_changes(capture_settings, _REFUSAL):
+        # Under default_off, whether the caller may see the tool is settled first.
+        if (
+            not is_default_off(capture_settings)
+            and not is_report(what_happened)
+            and not overlay_changes(capture_settings, _REFUSAL)
+        ):
             return {"ok": False, "error": build_refusal_text(annotation_tool_name=name)}
 
         rc = ctx.request_context if ctx is not None else None
