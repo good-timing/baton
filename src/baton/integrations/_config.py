@@ -458,6 +458,21 @@ class VendorConfig:
     """How often ``settings="console"`` reads the saved settings, in seconds. At
     least 15."""
 
+    default_off: bool = False
+    """Keep Baton off except for callers an audience on the Capture page
+    matches by label, client or share. Everyone does not count: it matches
+    every caller. Needs ``settings="console"``.
+
+    Any other caller gets your tools with no ``user_goal`` and no report tool,
+    no overlay applies, and none of their requests sends an event. That is also
+    what everyone gets until the first settings read succeeds, while nothing is
+    saved, and when matching fails.
+
+    Baton adds nothing to the server instructions, for any caller: they are
+    sent before the caller is known. A caller who starts or stops matching sees
+    the change in their tools at their next ``tools/list``; events start or
+    stop at their next request."""
+
     resolve_principal: ResolvePrincipalHook | None = None
     """Optional vendor-supplied identity resolver — the ONLY source of
     ``principal``, ``organization`` and ``labels`` (SPEC §11.4). Unset, no
@@ -678,11 +693,17 @@ def build_capture_settings(config: VendorConfig, tenant_id: str) -> CaptureSetti
     if config.settings != "console" or config.dsn is None:
         return None
     return console_settings(
-        parse_dsn(config.dsn), tenant_id, config.vendor_id, config.settings_refresh_s
+        parse_dsn(config.dsn),
+        tenant_id,
+        config.vendor_id,
+        config.settings_refresh_s,
+        default_off=config.default_off,
     )
 
 
-def console_settings(dsn: Dsn, tenant_id: str, vendor_id: str, refresh_s: float) -> CaptureSettings:
+def console_settings(
+    dsn: Dsn, tenant_id: str, vendor_id: str, refresh_s: float, *, default_off: bool = False
+) -> CaptureSettings:
     """The Capture page's settings for ``vendor_id``, not yet reading."""
     fetcher = SettingsFetcher(
         origin=dsn.origin,
@@ -692,7 +713,11 @@ def console_settings(dsn: Dsn, tenant_id: str, vendor_id: str, refresh_s: float)
         refresh_s=refresh_s,
     )
     return CaptureSettings(
-        vendor_id=vendor_id, fetcher=fetcher, candidate=env_candidate(), task=env_task()
+        vendor_id=vendor_id,
+        fetcher=fetcher,
+        candidate=env_candidate(),
+        task=env_task(),
+        default_off=default_off,
     )
 
 
@@ -776,6 +801,13 @@ def _validate_vendor_config(config: VendorConfig) -> None:
     validate_settings(
         config.settings, config.settings_refresh_s, has_dsn=bool(config.dsn), owner="VendorConfig"
     )
+    if not isinstance(config.default_off, bool):
+        raise ValueError(f"VendorConfig.default_off {config.default_off!r} must be True or False.")
+    if config.default_off and config.settings != "console":
+        raise ValueError(
+            "VendorConfig(default_off=True) turns Baton on only for the Console's "
+            "audiences, so it needs settings='console'."
+        )
     if config.report_mode is not None and config.report_mode not in REPORT_MODES:
         raise ValueError(
             f"VendorConfig.report_mode {config.report_mode!r} must be "

@@ -227,6 +227,33 @@ On the library path, pass `settings="console"` to `Client` or `AsyncClient`; the
 
 Labels come from your `resolve_principal` hook, as `Principal(labels=[...])` or `Organization(labels=[...])`. Up to 20 per caller, sent on every event, so send only names you are happy for Baton to see. A share of callers is picked by the principal's id, so the same person always lands in the same group. A caller with no principal is never in a share, even with an organization. To target a company, give its `Organization` a label.
 
+### Off unless an audience matches
+
+**Keep Baton off in production except for the audiences you choose.** Add `default_off=True`:
+
+```python
+install_baton(mcp, VendorConfig(
+    dsn="https://baton_pk_...",
+    settings="console",
+    default_off=True,
+    resolve_principal=who_is_calling,  # returns Principal(..., labels=["beta"])
+))
+```
+
+Then add an audience on the Capture page, such as the label `beta`. Baton is on for callers that audience matches, with its settings. Everyone does not turn Baton on, because it matches every caller: its settings and overlay are not used.
+
+- **Any other caller** gets your tools with no `user_goal` and no report tool, and none of their requests sends an event. A `user_goal` sent from an older tool list is still removed before your tool runs, and is not recorded.
+- **Baton is also off** until the first settings read succeeds, while nothing is saved, and when matching fails. If Baton can't be reached later, the last settings read still apply. The server itself still reads its settings from Baton.
+- **Your server never has the report tool or `user_goal`.** Baton adds them to the tool list it serves a matched caller, so if that fails, the caller gets your own list. If Baton can't change the tool list on your mcp version, it logs a warning at install and neither is served to anyone.
+- **Nothing is added to your server instructions**, for any caller, because they are sent before the caller is known. This includes instruction text from the Console.
+- **A change takes effect without a redeploy.** Events start or stop at the caller's next request once the SDK has read the change. `user_goal` and the report tool change at their next `tools/list`, so some clients need to reconnect. The same goes for someone who signs in partway through a session.
+
+To pick people by email, check the email in your `resolve_principal` hook and return a label. Audiences do not match on email. A client name is whatever the client says it is, so use a label to choose who Baton records.
+
+Tell the people Baton is on for what it records. If you list your server in a directory, describe both modes to its reviewers: being off for a reviewer does not replace telling them.
+
+`default_off` is for `install_baton` and `create_baton`. `Client` and `AsyncClient` do not have it.
+
 ## PII scrubbing
 
 **On by default.** `baton.scrub.Scrubber` walks every event payload and redacts email / `Bearer …` / `sk-*` / `AKIA*` / JWT / Luhn-validated card / NA-format phone, plus a list of sensitive field names. Opt out by passing a config instead of a bare DSN:

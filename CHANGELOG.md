@@ -8,6 +8,21 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
 
 ---
 
+## Unreleased
+
+### Added
+
+- **`VendorConfig(default_off=True)` keeps Baton off except for callers an
+  audience matches** by label, client or share. It needs
+  `settings="console"`. Everyone does not count, because it matches every
+  caller. Any other caller gets no `user_goal`, report tool or overlay, and
+  none of their requests sends an event. Baton is also off until settings are
+  read and when matching fails, and it adds nothing to the server
+  instructions for any caller. The report tool is never registered on the
+  vendor's server: Baton adds it to a matched caller's tool list. Without
+  `default_off` nothing changes. The
+  library API (`Client`, `AsyncClient`) does not have it.
+
 ## 1.3.6: a call end too large to send arrives without its result
 
 ### Changed
