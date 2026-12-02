@@ -48,6 +48,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from baton._capture_settings import is_default_off
 from baton._optout import capture_disabled
 from baton.integrations._annotation_name import (
     InstallText,
@@ -161,7 +162,9 @@ def attach(mcp: FastMCP, config: VendorConfig, text: InstallText, shared: Shared
     # ``instructions`` property is read-only on both mcp 1.x and 2.0; the
     # writable backing differs across the rename (``_mcp_server`` →
     # ``_lowlevel_server``), so route through the compat helper.
-    write_ours(mcp, text.instructions, set_server_instructions, shared.warned)
+    default_off = is_default_off(shared.capture_settings)
+    if not default_off:
+        write_ours(mcp, text.instructions, set_server_instructions, shared.warned)
     per_caller = per_caller_surface(mcp, config, text, shared, set_server_instructions)
 
     # Wrap currently-registered tools + patch add_tool for future ones.
@@ -199,7 +202,7 @@ def attach(mcp: FastMCP, config: VendorConfig, text: InstallText, shared: Shared
             ),
         )
 
-    install_lifecycle_capture(
+    seam_installed = install_lifecycle_capture(
         lambda: get_lowlevel_server(mcp),
         tenant_id=tenant_id,
         vendor_id=config.vendor_id,
@@ -222,7 +225,8 @@ def attach(mcp: FastMCP, config: VendorConfig, text: InstallText, shared: Shared
 
     # Register the annotation tool LAST so the wrap layer's add_tool patch
     # knows to skip wrapping it (by name match).
-    if text.names is not None:
+    # Only the request seam can keep the tool from a caller Baton is off for.
+    if text.names is not None and (seam_installed or not default_off):
         mark_report_tool(mcp, annotation_tool_name)
         register_annotation_tool(
             mcp,

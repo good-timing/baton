@@ -150,6 +150,11 @@ class CallSettings:
     intent_param_mode: str | None = None
     report_mode: str | None = None
     overlay: Overlay | None = None
+    off: bool = False
+    """Baton is off for this caller (``default_off``)."""
+
+
+OFF_SETTINGS = CallSettings(CaptureObserved(), off=True)
 
 
 @dataclass(frozen=True)
@@ -185,6 +190,10 @@ class SettingsDocument:
     server_overlay: Overlay | None = None
 
     def settings_for(self, caller: Caller, vendor_id: str) -> CallSettings:
+        audience = self.audience_for(caller, vendor_id)
+        return self.unmatched if audience is None else audience.settings
+
+    def audience_for(self, caller: Caller, vendor_id: str) -> Audience | None:
         bucket = (
             share_bucket(vendor_id, caller.share_key)
             if self.uses_share and caller.share_key is not None
@@ -192,8 +201,8 @@ class SettingsDocument:
         )
         for audience in self.audiences:
             if audience.matches(caller, bucket):
-                return audience.settings
-        return self.unmatched
+                return audience
+        return None
 
     @functools.cached_property
     def hidden_somewhere(self) -> frozenset[str]:
@@ -455,7 +464,9 @@ class CaptureSettings:
         candidate: str | None = None,
         task: str | None = None,
         start_timeout_s: float = CANDIDATE_START_TIMEOUT_S,
+        default_off: bool = False,
     ) -> None:
+        self.default_off = default_off
         self._vendor_id = vendor_id
         self._fetcher = fetcher
         self._candidate = candidate
@@ -513,8 +524,13 @@ class CaptureSettings:
             document = self._header_document(caller.candidate) or self._fetcher.document
             task = caller.task
         if document is None:
-            return None
-        settings = document.settings_for(caller, self._vendor_id)
+            return OFF_SETTINGS if self.default_off else None
+        audience = document.audience_for(caller, self._vendor_id)
+        # The Console always ends with an audience that matches everyone, so
+        # only one with a rule can turn Baton on.
+        if self.default_off and (audience is None or audience.matches_everyone):
+            return OFF_SETTINGS
+        settings = document.unmatched if audience is None else audience.settings
         if task is None or settings.capture.candidate is None:
             return settings
         return replace(settings, capture=settings.capture.model_copy(update={"task": task}))
@@ -583,6 +599,10 @@ class CaptureSettings:
             if len(self._held) <= CANDIDATES_HELD:
                 break
             del self._held[key]
+
+
+def is_default_off(settings: CaptureSettings | None) -> bool:
+    return settings is not None and settings.default_off
 
 
 def overlay_changes(settings: CaptureSettings | None, piece: str) -> bool:

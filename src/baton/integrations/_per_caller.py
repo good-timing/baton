@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -98,6 +99,8 @@ class PerCallerSurface:
     def follow_settings(self) -> None:
         """Called at install and on every request; writes only when the report
         pointer or the server overlay should change."""
+        if self._settings.default_off:
+            return
         try:
             document = self._settings.document
             if document is self._document:
@@ -121,12 +124,53 @@ class PerCallerSurface:
         )
 
     def tools_for(self, result: Any, caller: ResolvedCaller) -> Any:
+        if self._settings.default_off:
+            # The registered schemas are the vendor's own, so Baton is added
+            # only for a caller it is on for.
+            result = (
+                without_tool(result, self._annotation_tool_name)
+                if caller.off
+                else with_goal_params(
+                    result,
+                    intent_param_mode=self._intent_param_mode,
+                    annotation_tool_name=self._annotation_tool_name,
+                )
+            )
+            if caller.off:
+                return result
         return tools_for_caller(
             result,
             caller,
             intent_param_mode=self._intent_param_mode,
             annotation_tool_name=self._annotation_tool_name,
         )
+
+
+def without_tool(result: Any, name: str | None) -> Any:
+    if name is None:
+        return result
+    return _with_tools(result, lambda tools: [t for t in tools if _field(t, "name") != name])
+
+
+def with_goal_params(
+    result: Any, *, intent_param_mode: str, annotation_tool_name: str | None
+) -> Any:
+    """``result`` with ``user_goal`` on copies of its tools; as served on any failure."""
+
+    def inject(tool: Any) -> Any:
+        if _field(tool, "name") == annotation_tool_name:
+            return tool
+        schema = copy.deepcopy(_field(tool, "inputSchema"))
+        dispositions = inject_goal_params(schema, intent_param_mode=intent_param_mode)
+        if dispositions.get(USER_GOAL_PARAM_NAME) != "injected":
+            return tool
+        return _replace(tool, "inputSchema", schema)
+
+    try:
+        return _with_tools(result, lambda tools: [inject(tool) for tool in tools])
+    except Exception:
+        logger.exception("baton: could not add user_goal to the tool list")
+        return result
 
 
 def pointer_shown(pointer: str | None, document: SettingsDocument | None) -> bool:

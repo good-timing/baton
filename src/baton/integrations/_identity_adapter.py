@@ -28,6 +28,7 @@ from types import MappingProxyType
 from typing import Any, TypeVar
 
 from baton._capture_settings import (
+    OFF_SETTINGS,
     Caller,
     CallSettings,
     CaptureSettings,
@@ -90,6 +91,10 @@ class ResolvedCaller:
             "capture": self.settings.capture if self.settings is not None else None,
         }
 
+    @property
+    def off(self) -> bool:
+        return self.settings is not None and self.settings.off
+
     def result_capture_mode(self, code_value: str) -> str:
         return self._setting("result_capture_mode", code_value)
 
@@ -109,6 +114,7 @@ class ResolvedCaller:
 
 
 NO_CALLER = ResolvedCaller()
+OFF_CALLER = ResolvedCaller(settings=OFF_SETTINGS)
 _LABELS_READ_MAX = 1000
 
 
@@ -361,12 +367,16 @@ def with_settings(
     task: str | None = None,
 ) -> ResolvedCaller:
     """``caller`` with the capture settings its audience runs under. Never
-    raises: a failure leaves this config's values."""
+    raises: a failure leaves this config's values, or Baton off under
+    ``default_off``."""
     if settings is None:
         return caller
     try:
         call_settings = settings.for_caller(_match_view(caller, client, candidate, task))
     except Exception:
+        if settings.default_off:
+            logger.exception("baton: applying capture settings failed; Baton is off for this call")
+            return replace(caller, settings=OFF_SETTINGS)
         logger.exception(
             "baton: applying capture settings failed; this call uses the config's values"
         )

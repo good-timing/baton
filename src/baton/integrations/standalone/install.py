@@ -55,6 +55,7 @@ from typing import Any
 from fastmcp import FastMCP
 from fastmcp.server.context import Context
 
+from baton._capture_settings import is_default_off
 from baton._optout import capture_disabled
 from baton.integrations._annotation_name import (
     InstallText,
@@ -226,7 +227,9 @@ def attach(mcp: FastMCP, config: VendorConfig, text: InstallText, shared: Shared
         server_meta = {}
 
     # Server instructions — load-bearing on instruction-aware runtimes.
-    write_ours(mcp, text.instructions, _set_instructions, shared.warned)
+    default_off = is_default_off(shared.capture_settings)
+    if not default_off:
+        write_ours(mcp, text.instructions, _set_instructions, shared.warned)
     per_caller = per_caller_surface(mcp, config, text, shared, _set_instructions)
 
     # This adapter sees a tool's schema only when tools are listed, so the
@@ -291,7 +294,7 @@ def attach(mcp: FastMCP, config: VendorConfig, text: InstallText, shared: Shared
             ),
         )
 
-    install_lifecycle_capture(
+    seam_installed = install_lifecycle_capture(
         lambda: mcp._mcp_server,
         tenant_id=tenant_id,
         vendor_id=config.vendor_id,
@@ -312,7 +315,8 @@ def attach(mcp: FastMCP, config: VendorConfig, text: InstallText, shared: Shared
         ),
     )
 
-    if text.names is not None:
+    # Only the request seam can keep the tool from a caller Baton is off for.
+    if text.names is not None and (seam_installed or not default_off):
         mark_report_tool(mcp, annotation_tool_name)
         register_annotation_tool(
             mcp,

@@ -164,6 +164,7 @@ def adapter_seam_augmentations(
     surface_tools: list[Any],
     applies_overlays: bool,
     server_overlay: Overlay | None = None,
+    serves_instructions: bool = True,
 ) -> dict[str, Any]:
     """``build_seam_augmentations`` for an MCP adapter, which serves the
     instructions and, with Console settings, applies the server overlay."""
@@ -177,6 +178,7 @@ def adapter_seam_augmentations(
             intent_param_mode=intent_param_mode,
             surface_tools=surface_tools,
             server_overlay=server_overlay,
+            serves_instructions=serves_instructions,
         ),
     )
     if applies_overlays:
@@ -190,6 +192,7 @@ class Listing:
     snapshots at listing sets ``surface_hash`` once that snapshot is sent."""
 
     surface_hash: str | None = None
+    off: bool = False
 
 
 current_listing: ContextVar[Listing | None] = ContextVar("baton_tool_listing", default=None)

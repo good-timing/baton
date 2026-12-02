@@ -37,6 +37,7 @@ from baton.integrations._identity_adapter import (
 from baton.integrations._llm_text import (
     build_annotation_tool_description,
     build_refusal_text,
+    unknown_tool_text,
 )
 from baton.integrations._session import next_sequence
 from baton.integrations.official import _auth
@@ -165,6 +166,8 @@ def register_annotation_tool(
             client=client,
             headers=call_headers,
         )
+        if annotation_caller.off:
+            return {"ok": False, "error": unknown_tool_text(name)}
         if not is_report(what_happened):
             return {
                 "ok": False,

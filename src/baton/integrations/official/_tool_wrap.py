@@ -69,7 +69,7 @@ from datetime import UTC, datetime
 from time import monotonic
 from typing import Any
 
-from baton._capture_settings import CaptureSettings
+from baton._capture_settings import CaptureSettings, is_default_off
 from baton._overlays import Overlay
 from baton._result_capture import ResultCaptureMode, end_result_fields
 from baton._state import SessionCounter
@@ -285,7 +285,9 @@ def install_wraps(
         # tools already in the registry rather than re-detecting them "native".
         if name not in param_registry:
             try:
-                dispositions = _inject_goal_params(tool, intent_param_mode)
+                dispositions = _inject_goal_params(
+                    tool, intent_param_mode, in_place=not is_default_off(capture_settings)
+                )
             except Exception:
                 logger.exception("baton: intent-param injection failed for a tool")
             else:
@@ -360,13 +362,17 @@ def install_wraps(
 # =============================================================================
 
 
-def _inject_goal_params(tool: Any, intent_param_mode: str) -> dict[str, str]:
-    """``inject_goal_params`` on the tool's own schema, in place.
+def _inject_goal_params(
+    tool: Any, intent_param_mode: str, *, in_place: bool = True
+) -> dict[str, str]:
+    """``inject_goal_params`` on the tool's own schema, in place. Otherwise only
+    the dispositions: under ``default_off`` the list seam adds the param.
 
     Unlike the FastMCP middleware, which works on a copy on every
     ``on_list_tools``, this runs once at install, because ``tool.parameters``
     IS what ``FastMCP.list_tools`` advertises as ``inputSchema``."""
-    return inject_goal_params(tool.parameters, intent_param_mode=intent_param_mode)
+    schema = tool.parameters if in_place else copy.deepcopy(tool.parameters)
+    return inject_goal_params(schema, intent_param_mode=intent_param_mode)
 
 
 # =============================================================================
@@ -485,47 +491,6 @@ def _wrap_tool_run(
         context: Any = None,
         convert_result: bool = False,
     ) -> Any:
-        # Surface snapshot — lazy (see _SurfaceState docstring): this is the
-        # first point every install is guaranteed to reach an async context. ``dirty``
-        # keeps this a no-op on every call after the first stable surface.
-        # Fail-open, mirroring the fastmcp adapter's on_list_tools capture —
-        # this must never block the vendor's tool call. ``dirty`` is cleared
-        # FIRST so a hashing/serialization error (deterministic — would just
-        # re-throw identically every call) is one attempt per surface
-        # change, not a retry storm.
-        overlay = surface_state.server_overlay() if surface_state.server_overlay else None
-        overlay_id = overlay.id if overlay is not None else None
-        if overlay_id != surface_state.served_overlay_id:
-            surface_state.served_overlay_id = overlay_id
-            surface_state.dirty = True
-        if surface_state.dirty:
-            surface_state.dirty = False
-            try:
-                snapshot = surface_state.build_snapshot()
-                digest = surface_hash(snapshot)
-                seam = adapter_seam_augmentations(
-                    names=names,
-                    intent_param_mode=intent_param_mode,
-                    surface_tools=snapshot["tools"],
-                    applies_overlays=surface_state.server_overlay is not None,
-                    server_overlay=overlay,
-                )
-            except Exception:
-                logger.exception("baton: surface snapshot capture failed")
-            else:
-                if not surface_state.sent_surfaces.was_sent(digest, overlay_id):
-                    try:
-                        await emit_surface(
-                            fallback_session_id, digest, {**snapshot, "seam_augmentations": seam}
-                        )
-                    except Exception:
-                        logger.exception("baton: surface snapshot capture failed")
-                        # Not queued, unlike a failed build: the next call tries again.
-                        surface_state.dirty = True
-                    else:
-                        # Also when the sink is closed: counted once, not on every call.
-                        surface_state.sent_surfaces.mark(digest, overlay_id)
-
         # Strip the injected goal params IN PLACE, before snapshotting params —
         # ``arguments`` is the same object forwarded to the vendor handler, so
         # the strip keeps ``user_goal`` off the tool AND out
@@ -592,6 +557,51 @@ def _wrap_tool_run(
             client=call_client,
             headers=call_headers,
         )
+        if caller.off:
+            return await original_run(arguments, context=context, convert_result=convert_result)
+
+        # Surface snapshot — lazy (see _SurfaceState docstring): this is the
+        # first point every install is guaranteed to reach an async context. ``dirty``
+        # keeps this a no-op on every call after the first stable surface.
+        # Fail-open, mirroring the fastmcp adapter's on_list_tools capture —
+        # this must never block the vendor's tool call. ``dirty`` is cleared
+        # FIRST so a hashing/serialization error (deterministic — would just
+        # re-throw identically every call) is one attempt per surface
+        # change, not a retry storm.
+        overlay = surface_state.server_overlay() if surface_state.server_overlay else None
+        overlay_id = overlay.id if overlay is not None else None
+        if overlay_id != surface_state.served_overlay_id:
+            surface_state.served_overlay_id = overlay_id
+            surface_state.dirty = True
+        if surface_state.dirty:
+            surface_state.dirty = False
+            try:
+                snapshot = surface_state.build_snapshot()
+                digest = surface_hash(snapshot)
+                seam = adapter_seam_augmentations(
+                    names=names,
+                    intent_param_mode=intent_param_mode,
+                    surface_tools=snapshot["tools"],
+                    applies_overlays=surface_state.server_overlay is not None,
+                    server_overlay=overlay,
+                    serves_instructions=not is_default_off(capture_settings),
+                )
+            except Exception:
+                logger.exception("baton: surface snapshot capture failed")
+            else:
+                if not surface_state.sent_surfaces.was_sent(digest, overlay_id):
+                    try:
+                        await emit_surface(
+                            fallback_session_id, digest, {**snapshot, "seam_augmentations": seam}
+                        )
+                    except Exception:
+                        logger.exception("baton: surface snapshot capture failed")
+                        # Not queued, unlike a failed build: the next call tries again.
+                        surface_state.dirty = True
+                    else:
+                        # Also when the sink is closed: counted once, not on every call.
+                        surface_state.sent_surfaces.mark(digest, overlay_id)
+
         scrubbed_meta = clean_runtime_meta(scrubber, meta_dict, logger)
         call_session = await _resolve_call_session(
             headers=call_headers,

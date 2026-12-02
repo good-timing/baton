@@ -26,7 +26,7 @@ from typing import Any, NamedTuple
 
 from pydantic import TypeAdapter
 
-from baton._capture_settings import CaptureSettings, may_hide
+from baton._capture_settings import CaptureSettings, is_default_off, may_hide
 from baton._result_capture import ResultCaptureMode
 from baton._state import SessionCounter
 from baton._uuid import uuid7
@@ -43,6 +43,7 @@ from baton.integrations._error_result import (
     returned_error_fields,
 )
 from baton.integrations._identity_adapter import (
+    OFF_CALLER,
     ResolvedCaller,
     resolve_caller,
     token_claims,
@@ -154,16 +155,17 @@ def install_lifecycle_capture(
     call_seam: CallSeam | None = None,
     capture_settings: CaptureSettings | None = None,
     per_caller: PerCallerSurface | None = None,
-) -> None:
+) -> bool:
     """Send the tool list, resource and prompt events of the low-level ``mcp``
     server ``find_server`` returns, and with ``call_seam``, install the outer
     ``tools/call`` seam.
 
     ``read_request`` is given the low-level request context, or ``None`` where
     there is none. Never raises: a version with no known handler layout is
-    logged and served without these events. A second install on one server
-    changes nothing.
+    logged and served without these events, and returns ``False``. A second
+    install on one server changes nothing.
     """
+    default_off = is_default_off(capture_settings)
 
     async def opened(
         family: _Family,
@@ -253,6 +255,8 @@ def install_lifecycle_capture(
         serve: Callable[[Any], Awaitable[Any]],
     ) -> Any:
         request = await opened(family, read_request_context, params)
+        if default_off and (request is None or request.caller.off):
+            return await served_off(family, params, serve)
         if request is None:
             return await serve(params)
         envelope, sent, subject, session, caller = request
@@ -323,6 +327,18 @@ def install_lifecycle_capture(
         )
         return result
 
+    async def served_off(
+        family: _Family, params: Any, serve: Callable[[Any], Awaitable[Any]]
+    ) -> Any:
+        if family is not _TOOL_LIST:
+            return await serve(params)
+        token = current_listing.set(Listing(off=True))
+        try:
+            result = await serve(params)
+        finally:
+            current_listing.reset(token)
+        return result if per_caller is None else per_caller.tools_for(result, OFF_CALLER)
+
     async def around_call(
         call_seam: CallSeam,
         _family: _Family,
@@ -334,7 +350,13 @@ def install_lifecycle_capture(
             per_caller.follow_settings()
         name = getattr(params, "name", None)
         arguments = getattr(params, "arguments", None)
-        if not isinstance(name, str) or name == call_seam.annotation_tool_name:
+        if not isinstance(name, str):
+            return await serve(params)
+        if name == call_seam.annotation_tool_name:
+            if default_off:
+                request = await opened(_CALL_FAMILY, read_request_context, params, name)
+                if request is None or request.caller.off:
+                    return as_server_result(error_answer(call_seam.unknown_tool_text(name)))
             return await serve(params)
         arguments = arguments if isinstance(arguments, dict) else None
         goals: Goals | None = None
@@ -353,18 +375,20 @@ def install_lifecycle_capture(
         except Exception:
             logger.exception("baton: the tools/call strip failed; the inner capture strips instead")
             goals = None
-        slot = CallSlot(goals=goals)
+        # Off unless the caller is resolved below, so a failure there sends nothing.
+        slot = CallSlot(goals=goals, caller=OFF_CALLER if default_off else None)
         started_at = monotonic()
         hidden: tuple[_Opened, Any, Any] | None = None
         try:
             # A tool the server does not have is unknown, whatever an overlay says.
-            if may_hide(capture_settings, name) and call_seam.knows_tool(name) is not False:
+            hideable = may_hide(capture_settings, name) and call_seam.knows_tool(name) is not False
+            if hideable or default_off:
                 reported, reported_goals = _reported(name, arguments, goals)
                 request = await opened(_CALL_FAMILY, read_request_context, params, name, reported)
                 if request is not None:
                     slot.caller = request.caller
                     overlay = request.caller.overlay
-                    if overlay is not None and name in overlay.hidden_tools:
+                    if hideable and overlay is not None and name in overlay.hidden_tools:
                         answer = error_answer(call_seam.unknown_tool_text(name))
                         hidden = request, answer, as_server_result(answer)
         except Exception:
@@ -447,7 +471,7 @@ def install_lifecycle_capture(
             request = hidden_by or await opened(
                 _CALL_FAMILY, read_request_context, params, name, arguments
             )
-            if request is None:
+            if request is None or request.caller.off:
                 return
             session, caller = request.session, request.caller
             envelope = {**request.envelope, "call_id": str(uuid7())}
@@ -497,11 +521,13 @@ def install_lifecycle_capture(
             _wrap_handler(server, family, around)
         if call_seam is not None:
             _wrap_handler(server, _CALL_FAMILY, functools.partial(around_call, call_seam))
+        return True
     except Exception:
         logger.exception(
             "baton: tool list, resource and prompt events may be missing; "
             "this mcp version has no known request handler layout"
         )
+        return False
 
 
 def _reported(

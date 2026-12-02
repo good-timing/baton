@@ -30,7 +30,7 @@ from fastmcp.tools import Tool
 from mcp.types import CallToolRequestParams, ListToolsRequest
 from pydantic_core import to_jsonable_python
 
-from baton._capture_settings import CaptureSettings
+from baton._capture_settings import CaptureSettings, is_default_off
 from baton._overlays import Overlay
 from baton._result_capture import ResultCaptureMode, end_result_fields
 from baton._state import SessionCounter
@@ -141,6 +141,7 @@ class BatonMiddleware(Middleware):
         self._on_native_user_goal = on_native_user_goal
         self._resolve_principal_hook = resolve_principal_hook
         self._capture_settings = capture_settings
+        self._default_off = is_default_off(capture_settings)
         # tool_name -> {param_name: "injected" | "native"}. Populated at
         # on_list_tools; read at on_call_tool to decide strip-vs-forward, per
         # param, independently. A plain dict (no lock) is safe: all access is
@@ -168,9 +169,11 @@ class BatonMiddleware(Middleware):
         rather than dropping it from the listing.
         """
         tools = await call_next(context)
-        digest = await self._maybe_emit_surface_snapshot(tools)
-        # Set even to None: a mounted server's Baton may have named this listing first.
         listing = current_listing.get()
+        # Under ``default_off`` a listing no client asked for has no caller to be on for.
+        off = self._default_off and (listing is None or listing.off)
+        digest = None if off else await self._maybe_emit_surface_snapshot(tools)
+        # Set even to None: a mounted server's Baton may have named this listing first.
         if listing is not None:
             listing.surface_hash = digest
         out: list[Tool] = []
@@ -193,7 +196,8 @@ class BatonMiddleware(Middleware):
                 and self._on_native_user_goal is not None
             ):
                 self._on_native_user_goal(tool.name)
-            out.append(new_tool)
+            # Under ``default_off`` the list seam adds the param, for callers Baton is on for.
+            out.append(tool if self._default_off else new_tool)
         return out
 
     def _annotation_tool_as_advertised(self, tool: Tool) -> Tool:
@@ -259,6 +263,7 @@ class BatonMiddleware(Middleware):
                 surface_tools=surface_tools,
                 applies_overlays=self._server_overlay is not None,
                 server_overlay=overlay,
+                serves_instructions=not self._default_off,
             )
 
             seq = await self._counter.next(self._fallback_session_id)
@@ -419,6 +424,8 @@ class BatonMiddleware(Middleware):
             client=client,
             headers=call_headers,
         )
+        if caller.off:
+            return await call_next(context)
         scrubbed_meta = clean_runtime_meta(self._scrubber, meta_dict, logger)
 
         # Read once per call, beside the session it conditions: SPEC §3.4
