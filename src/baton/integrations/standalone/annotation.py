@@ -22,7 +22,7 @@ from typing import Any
 
 from fastmcp import Context, FastMCP
 
-from baton._capture_settings import CaptureSettings, overlay_changes
+from baton._capture_settings import CaptureSettings, is_default_off, overlay_changes
 from baton._state import SessionCounter
 from baton.events import AnnotationEvent
 from baton.integrations._annotation_name import derive_annotation_tool_name
@@ -36,6 +36,7 @@ from baton.integrations._identity_adapter import (
 from baton.integrations._llm_text import (
     build_annotation_tool_description,
     build_refusal_text,
+    unknown_tool_text,
 )
 from baton.integrations._session import next_sequence
 from baton.integrations.standalone import _auth
@@ -93,7 +94,12 @@ def register_annotation_tool(
         context: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         # Refused in code, not by a required schema field: that makes agents invent a problem.
-        if not is_report(what_happened) and not overlay_changes(capture_settings, _REFUSAL):
+        # Under default_off, whether the caller may see the tool is settled first.
+        if (
+            not is_default_off(capture_settings)
+            and not is_report(what_happened)
+            and not overlay_changes(capture_settings, _REFUSAL)
+        ):
             return {"ok": False, "error": build_refusal_text(annotation_tool_name=name)}
 
         rc = ctx.request_context if ctx is not None else None
@@ -137,6 +143,8 @@ def register_annotation_tool(
             client=client,
             headers=call_headers,
         )
+        if annotation_caller.off:
+            return {"ok": False, "error": unknown_tool_text(name)}
         if not is_report(what_happened):
             return {
                 "ok": False,

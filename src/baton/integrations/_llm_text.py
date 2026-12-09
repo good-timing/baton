@@ -398,6 +398,7 @@ def served_agent_text(
     surface_tools: list[Any],
     vendor_serves_text: bool = False,
     server_overlay: Overlay | None = None,
+    serves_instructions: bool = True,
 ) -> dict[str, dict[str, str] | None]:
     """``seam_augmentations.agent_text`` (SPEC §11.4.2): Baton's own text as
     served to the vendor-true ``surface_tools``, after ``server_overlay``. A
@@ -428,6 +429,8 @@ def served_agent_text(
         served["report_tool.refusal"] = build_refusal_text(
             annotation_tool_name=names.annotation_tool_name
         )
+    if not serves_instructions:
+        served = {k: v for k, v in served.items() if k not in INSTRUCTION_PIECES}
     pieces: dict[str, dict[str, str] | None] = {}
     for piece, text in served.items():
         source = "default"

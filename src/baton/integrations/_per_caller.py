@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -98,6 +99,8 @@ class PerCallerSurface:
     def follow_settings(self) -> None:
         """Called at install and on every request; writes only when the report
         pointer or the server overlay should change."""
+        if self._settings.default_off:
+            return
         try:
             document = self._settings.document
             if document is self._document:
@@ -120,13 +123,72 @@ class PerCallerSurface:
             subagent_line=not a_tool_declares_user_goal(self._mcp),
         )
 
-    def tools_for(self, result: Any, caller: ResolvedCaller) -> Any:
+    def tools_for(self, result: Any, caller: ResolvedCaller, report_tool: Any = None) -> Any:
+        """``report_tool`` is the listing of a report tool the server does not
+        have, added here for a caller Baton is on for."""
+        if self._settings.default_off:
+            if caller.off:
+                return result
+            # The vendor's list is left as it is for everyone else, so Baton
+            # is added here, on copies.
+            result = with_goal_params(
+                result,
+                intent_param_mode=self._intent_param_mode,
+                annotation_tool_name=self._annotation_tool_name,
+            )
+            if report_tool is not None:
+                result = with_tool(result, report_tool)
         return tools_for_caller(
             result,
             caller,
             intent_param_mode=self._intent_param_mode,
             annotation_tool_name=self._annotation_tool_name,
         )
+
+
+def with_tool(result: Any, tool: Any) -> Any:
+    """``result`` with ``tool`` after its own, on the last page only; as served
+    on any failure."""
+    name = _field(tool, "name")
+
+    def add(tools: list[Any]) -> list[Any]:
+        if any(_field(t, "name") == name for t in tools):
+            return tools
+        return [*tools, tool]
+
+    try:
+        if _next_cursor(result) is not None:
+            return result
+        return _with_tools(result, add)
+    except Exception:
+        logger.exception("baton: could not add the report tool to the tool list")
+        return result
+
+
+def _next_cursor(result: Any) -> Any:
+    root = None if isinstance(result, Mapping) else getattr(result, "root", None)
+    return _field(root if root is not None else result, "nextCursor")
+
+
+def with_goal_params(
+    result: Any, *, intent_param_mode: str, annotation_tool_name: str | None
+) -> Any:
+    """``result`` with ``user_goal`` on copies of its tools; as served on any failure."""
+
+    def inject(tool: Any) -> Any:
+        if _field(tool, "name") == annotation_tool_name:
+            return tool
+        schema = copy.deepcopy(_field(tool, "inputSchema"))
+        dispositions = inject_goal_params(schema, intent_param_mode=intent_param_mode)
+        if dispositions.get(USER_GOAL_PARAM_NAME) != "injected":
+            return tool
+        return _replace(tool, "inputSchema", schema)
+
+    try:
+        return _with_tools(result, lambda tools: [inject(tool) for tool in tools])
+    except Exception:
+        logger.exception("baton: could not add user_goal to the tool list")
+        return result
 
 
 def pointer_shown(pointer: str | None, document: SettingsDocument | None) -> bool:
@@ -283,8 +345,11 @@ def _with_goal_mode(schema: Mapping[str, Any], goal: str) -> dict[str, Any]:
     return rebuilt
 
 
-# mcp 2.x names the schema field ``input_schema``; ``inputSchema`` is its alias.
-_ATTRIBUTES = {"inputSchema": ("input_schema", "inputSchema")}
+# mcp 2.x names these fields in snake_case, with the wire names as aliases.
+_ATTRIBUTES = {
+    "inputSchema": ("input_schema", "inputSchema"),
+    "nextCursor": ("next_cursor", "nextCursor"),
+}
 
 
 def _attribute(obj: Any, wire_name: str) -> str | None:
