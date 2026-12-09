@@ -151,7 +151,7 @@ def harness(
         fetcher = _Fetcher(document)
         monkeypatch.setattr(
             "baton.client.console_settings",
-            lambda _dsn, _tenant, vendor_id, _refresh: CaptureSettings(
+            lambda _dsn, _tenant, vendor_id, _refresh, **_: CaptureSettings(
                 vendor_id=vendor_id,
                 fetcher=fetcher,  # type: ignore[arg-type]
             ),
@@ -546,7 +546,7 @@ def test_a_server_name_with_no_tool_name_falls_back_to_the_vendor_id(
 ) -> None:
     monkeypatch.setattr(
         "baton.client.console_settings",
-        lambda _dsn, _tenant, vendor_id, _refresh: CaptureSettings(
+        lambda _dsn, _tenant, vendor_id, _refresh, **_: CaptureSettings(
             vendor_id=vendor_id,
             fetcher=_Fetcher(None),  # type: ignore[arg-type]
         ),

@@ -13,7 +13,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from baton._capture_settings import CaptureSettings, SettingsDocument
+from baton._capture_settings import CaptureSettings, SettingsDocument, is_default_off
 from baton._library_surface import INTENT_PARAM_MODE, Surface, known_tools, serve_tools
 from baton._report_tool import ReportTool
 from baton.integrations._annotation_name import AnnotationNames
@@ -82,7 +82,7 @@ class Call:
     goals: Goals
     message: Any
     """What dispatch gets."""
-    kind: Literal["forward", "report", "refused", "hidden"] = "forward"
+    kind: Literal["forward", "report", "refused", "hidden", "off"] = "forward"
     answer: dict[str, Any] | None = None
     """Baton's own answer, unless the call is forwarded."""
     report: dict[str, Any] | None = None
@@ -126,6 +126,7 @@ class Serving:
     ) -> None:
         self._report = report
         self._settings = settings
+        self._default_off = is_default_off(settings)
         self._lock = threading.Lock()
         self._server_meta: dict[str, Any] = {
             "server_info": None,
@@ -225,6 +226,9 @@ class Serving:
             native_goal = any(
                 d.get(USER_GOAL_PARAM_NAME) == "native" for d in self._dispositions.values()
             )
+        # Sent before the caller is known, so it cannot depend on one.
+        if self._default_off:
+            return answer
         report = self._ours()
         document = self._document()
         pointer = (
@@ -255,6 +259,8 @@ class Serving:
             served.dispositions,
             {t["name"] for t in tools if isinstance(t, Mapping) and isinstance(t.get("name"), str)},
         )
+        if caller.off:
+            return None
         report = self._ours()
         first_page = request.params.get("cursor") is None
         out = list(served.tools)
@@ -267,7 +273,7 @@ class Serving:
                     "inputSchema": tool.input_schema,
                 }
             )
-        document = self._document()
+        document = None if self._default_off else self._document()
         overlay = document.server_overlay if document is not None else None
         listed = tools_for_caller(
             {**result, "tools": out},
@@ -285,6 +291,7 @@ class Serving:
                 surface_tools=surface[0]["tools"] if surface is not None else [],
                 applies_overlays=self._settings is not None,
                 server_overlay=overlay,
+                serves_instructions=not self._default_off,
             ),
             overlay.id if overlay is not None else None,
         )
@@ -302,6 +309,10 @@ class Serving:
             dispositions = self._dispositions.get(name)
         report = self._ours()
         if report is not None and name == report[1].name:
+            if caller.off:
+                return Call(
+                    name, {}, _NO_GOALS, message, kind="off", answer=_unknown(name, message)
+                )
             return self._report_call(report[1], name, arguments, message, caller)
         if dispositions is None and USER_GOAL_PARAM_NAME in arguments and not self._warned_unlisted:
             self._warned_unlisted = True
@@ -357,8 +368,12 @@ _NO_GOALS: Goals = (None, None, None)
 
 
 def _hidden(name: str, arguments: dict[str, Any], goals: Goals, message: Mapping[str, Any]) -> Call:
+    return Call(name, arguments, goals, message, kind="hidden", answer=_unknown(name, message))
+
+
+def _unknown(name: str, message: Mapping[str, Any]) -> dict[str, Any]:
     result = {"content": [{"type": "text", "text": unknown_tool_text(name)}], "isError": True}
-    return Call(name, arguments, goals, message, kind="hidden", answer=_answer(message, result))
+    return _answer(message, result)
 
 
 def _forwarded(

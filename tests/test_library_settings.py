@@ -59,7 +59,7 @@ def _use(monkeypatch: pytest.MonkeyPatch, document: dict[str, Any] | None) -> _F
     fetcher = _Fetcher(document)
     monkeypatch.setattr(
         "baton.client.console_settings",
-        lambda _dsn, _tenant, vendor_id, _refresh: CaptureSettings(
+        lambda _dsn, _tenant, vendor_id, _refresh, **_: CaptureSettings(
             vendor_id=vendor_id,
             fetcher=fetcher,  # type: ignore[arg-type]
         ),

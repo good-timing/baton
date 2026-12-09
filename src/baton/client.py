@@ -107,7 +107,12 @@ from time import monotonic
 from types import TracebackType
 from typing import Any, Self, TypeVar, cast
 
-from baton._capture_settings import DEFAULT_REFRESH_S, REPORT_MODES, CaptureSettings
+from baton._capture_settings import (
+    DEFAULT_REFRESH_S,
+    REPORT_MODES,
+    CaptureSettings,
+    is_default_off,
+)
 from baton._dsn import parse_dsn, select_dsn
 from baton._library_serve import (
     TOOL_CALL,
@@ -163,6 +168,7 @@ from baton.integrations._annotation_name import (
 from baton.integrations._config import (
     candidate_needs_console,
     console_settings,
+    validate_default_off,
     validate_settings,
 )
 from baton.integrations._error_result import (
@@ -498,6 +504,7 @@ def _resolve_client_config(
     settings_refresh_s: float = DEFAULT_REFRESH_S,
     report_mode: str | None = None,
     vendor_display_name: str | None = None,
+    default_off: bool = False,
 ) -> _ClientConfig:
     """The library API's config resolution — the twin of ``install_baton``'s.
 
@@ -536,6 +543,7 @@ def _resolve_client_config(
     )
     validate_settings(settings, settings_refresh_s, has_dsn=dsn_string is not None, owner="Client")
     candidate_needs_console(settings)
+    validate_default_off(default_off, settings, owner="Client")
     if report_mode is not None and report_mode not in REPORT_MODES:
         raise ValueError(
             f"Client.report_mode {report_mode!r} must be one of {sorted(REPORT_MODES)}."
@@ -554,7 +562,13 @@ def _resolve_client_config(
             consent_token=consent,
             result_capture_mode=mode,
             capture_settings=(
-                console_settings(parsed, parsed.tenant_id, parsed.vendor_id, settings_refresh_s)
+                console_settings(
+                    parsed,
+                    parsed.tenant_id,
+                    parsed.vendor_id,
+                    settings_refresh_s,
+                    default_off=default_off,
+                )
                 if settings == "console"
                 else None
             ),
@@ -939,7 +953,7 @@ class Trace:
             # ``_SCRUB_FAILED``, which ``_end_result_fields`` turns back into
             # a throw inside the build thunk so the event is dropped rather
             # than sent with a fabricated ``result=None``.
-            if self._client._disabled:
+            if self._silent():
                 # ⚠ The kill switch stops the WORK, not just the write. An
                 # operator flips it precisely when our capture is implicated
                 # in an incident, often the scrubber itself — so a disabled
@@ -964,6 +978,10 @@ class Trace:
                 self._observed_result = _SCRUB_FAILED
             self._observed_error = None
         return self
+
+    def _silent(self) -> bool:
+        """No event for this call: the off switch, or a caller ``default_off`` keeps off."""
+        return self._client._disabled or self._session.caller.off
 
     def _withholding(self) -> bool:
         return withholding(
@@ -995,6 +1013,8 @@ class Trace:
         self._observed_error = None
         self._observed_warned = False
         self._failure_fields = {}
+        if self._silent():
+            return self
         # Read into a LOCAL before the thunk. ``_start_seq`` is ``int | None``
         # and ``__enter__`` has just set it; a closure cannot carry that
         # narrowing, and a thunk re-reading the attribute would see whatever
@@ -1023,6 +1043,8 @@ class Trace:
         # ahead of the exception path's early return, which is the path that
         # would otherwise keep the stale value.
         self._start_seq = None
+        if self._silent():
+            return
         duration_ms = self._compute_duration_ms()
         end_seq = self._client._next_seq()
 
@@ -1048,16 +1070,7 @@ class Trace:
             )
             return  # re-raise
 
-        # ⚠ ``not _disabled``: the disabled branch of ``observed()`` parks
-        # ``_UNSET`` deliberately (it refuses to run the scrubber), which is
-        # indistinguishable here from the vendor forgetting the call. Without
-        # this, flipping the kill switch tells them to do a thing they just
-        # did — and nothing is emitted either way.
-        if (
-            self._observed_result is _UNSET
-            and self._observed_error is None
-            and not self._client._disabled
-        ):
+        if self._observed_result is _UNSET and self._observed_error is None:
             import warnings
 
             warnings.warn(
@@ -1371,6 +1384,7 @@ class Client(_Sessions):
         report_mode: str | None = None,
         vendor_display_name: str | None = None,
         tools: VendorTools | None = None,
+        default_off: bool = False,
     ) -> None:
         switch = capture_disabled()
         self._disabled: bool = switch is not None
@@ -1388,6 +1402,7 @@ class Client(_Sessions):
                 settings_refresh_s=settings_refresh_s,
                 report_mode=report_mode,
                 vendor_display_name=vendor_display_name,
+                default_off=default_off,
             )
         )
 
@@ -1515,6 +1530,8 @@ class Client(_Sessions):
         suggested_improvement: str | None,
         context: dict[str, Any] | None,
     ) -> None:
+        if session.caller.off:
+            return
         seq = self._next_seq()
         self._emit_sync(
             lambda: _annotation_event(
@@ -1554,7 +1571,7 @@ class Client(_Sessions):
         read is returned as it came.
         """
         self._flag_double_wiring("list_tools")
-        if self._bridge is None:
+        if self._bridge is None or is_default_off(self._capture_settings):
             return tools
         served, event = self._serve(tools, server_info, capabilities, instructions)
         self._send_snapshot(event)
@@ -1582,7 +1599,9 @@ class Client(_Sessions):
         and sends the snapshot. ``tools/call`` is traced, with ``user_goal``
         removed before ``dispatch`` sees it; Baton answers the report tool and
         a tool the caller's overlay hides itself. Anything else goes to
-        ``dispatch`` as it came.
+        ``dispatch`` as it came. Under ``default_off``, ``initialize`` gets no
+        instructions, and a caller no audience matches gets the vendor's own
+        answers and sends nothing.
 
         ``principal``, ``headers`` and ``session_id`` are as on ``session()``.
         A process learns the vendor's tools from the lists it serves. Until it
@@ -1630,6 +1649,8 @@ class Client(_Sessions):
             if call.answer is not None:
                 self._answer_ourselves(call)
                 return call.answer
+            if caller.off:
+                return dispatch(call.message)
             try:
                 trace = stack.enter_context(self.trace(**call.trace_kwargs()))
             except Exception:
@@ -1990,7 +2011,7 @@ class AsyncTrace:
             # ``_SCRUB_FAILED``, which ``_end_result_fields`` turns back into
             # a throw inside the build thunk so the event is dropped rather
             # than sent with a fabricated ``result=None``.
-            if self._client._disabled:
+            if self._silent():
                 # ⚠ The kill switch stops the WORK, not just the write. An
                 # operator flips it precisely when our capture is implicated
                 # in an incident, often the scrubber itself — so a disabled
@@ -2015,6 +2036,10 @@ class AsyncTrace:
                 self._observed_result = _SCRUB_FAILED
             self._observed_error = None
         return self
+
+    def _silent(self) -> bool:
+        """No event for this call: the off switch, or a caller ``default_off`` keeps off."""
+        return self._client._disabled or self._session.caller.off
 
     def _withholding(self) -> bool:
         return withholding(
@@ -2046,6 +2071,8 @@ class AsyncTrace:
         self._observed_error = None
         self._observed_warned = False
         self._failure_fields = {}
+        if self._silent():
+            return self
         # See ``Trace.__enter__`` for why this is a local, not an attribute
         # read inside the thunk.
         start_seq = self._start_seq
@@ -2072,6 +2099,8 @@ class AsyncTrace:
         # ahead of the exception path's early return, which is the path that
         # would otherwise keep the stale value.
         self._start_seq = None
+        if self._silent():
+            return
         duration_ms = (
             int((monotonic() - self._call_started_at) * 1000)
             if self._call_started_at is not None
@@ -2101,16 +2130,7 @@ class AsyncTrace:
             )
             return
 
-        # ⚠ ``not _disabled``: the disabled branch of ``observed()`` parks
-        # ``_UNSET`` deliberately (it refuses to run the scrubber), which is
-        # indistinguishable here from the vendor forgetting the call. Without
-        # this, flipping the kill switch tells them to do a thing they just
-        # did — and nothing is emitted either way.
-        if (
-            self._observed_result is _UNSET
-            and self._observed_error is None
-            and not self._client._disabled
-        ):
+        if self._observed_result is _UNSET and self._observed_error is None:
             import warnings
 
             warnings.warn(
@@ -2177,6 +2197,7 @@ class AsyncClient(_Sessions):
         report_mode: str | None = None,
         vendor_display_name: str | None = None,
         tools: VendorTools | None = None,
+        default_off: bool = False,
     ) -> None:
         switch = capture_disabled()
         self._disabled: bool = switch is not None
@@ -2194,6 +2215,7 @@ class AsyncClient(_Sessions):
                 settings_refresh_s=settings_refresh_s,
                 report_mode=report_mode,
                 vendor_display_name=vendor_display_name,
+                default_off=default_off,
             )
         )
 
@@ -2284,6 +2306,8 @@ class AsyncClient(_Sessions):
         suggested_improvement: str | None,
         context: dict[str, Any] | None,
     ) -> None:
+        if session.caller.off:
+            return
         seq = self._next_seq()
         await self._emit(
             lambda: _annotation_event(
@@ -2313,7 +2337,7 @@ class AsyncClient(_Sessions):
     ) -> list[Any]:
         """Async equivalent of ``Client.list_tools``."""
         self._flag_double_wiring("list_tools")
-        if self._disabled:
+        if self._disabled or is_default_off(self._capture_settings):
             return tools
         served, event = self._serve(tools, server_info, capabilities, instructions)
         await self._send_snapshot(event)
@@ -2380,6 +2404,8 @@ class AsyncClient(_Sessions):
             if call.answer is not None:
                 await self._answer_ourselves(call)
                 return call.answer
+            if caller.off:
+                return await _dispatched(dispatch, call.message)
             try:
                 trace = await stack.enter_async_context(self.trace(**call.trace_kwargs()))
             except Exception:

@@ -721,6 +721,16 @@ def console_settings(
     )
 
 
+def validate_default_off(default_off: object, settings: object, *, owner: str) -> None:
+    if not isinstance(default_off, bool):
+        raise ValueError(f"{owner}.default_off {default_off!r} must be True or False.")
+    if default_off and settings != "console":
+        raise ValueError(
+            f"{owner}(default_off=True) turns Baton on only for the Console's "
+            "audiences, so it needs settings='console'."
+        )
+
+
 def candidate_needs_console(settings: str) -> None:
     """``BATON_CANDIDATE`` is read only with Console settings; say so loudly,
     since a test run would otherwise measure today's text."""
@@ -801,13 +811,7 @@ def _validate_vendor_config(config: VendorConfig) -> None:
     validate_settings(
         config.settings, config.settings_refresh_s, has_dsn=bool(config.dsn), owner="VendorConfig"
     )
-    if not isinstance(config.default_off, bool):
-        raise ValueError(f"VendorConfig.default_off {config.default_off!r} must be True or False.")
-    if config.default_off and config.settings != "console":
-        raise ValueError(
-            "VendorConfig(default_off=True) turns Baton on only for the Console's "
-            "audiences, so it needs settings='console'."
-        )
+    validate_default_off(config.default_off, config.settings, owner="VendorConfig")
     if config.report_mode is not None and config.report_mode not in REPORT_MODES:
         raise ValueError(
             f"VendorConfig.report_mode {config.report_mode!r} must be "

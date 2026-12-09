@@ -20,8 +20,12 @@ The format is loosely based on [Keep a Changelog](https://keepachangelog.com/en/
   read and when matching fails, and it adds nothing to the server
   instructions for any caller. The report tool is never registered on the
   vendor's server: Baton adds it to a matched caller's tool list. Without
-  `default_off` nothing changes. The
-  library API (`Client`, `AsyncClient`) does not have it.
+  `default_off` nothing changes.
+- **`Client(default_off=True)` and `AsyncClient(default_off=True)`** do the
+  same through `serve()`, matched on the caller (principal, client). The
+  direct calls follow it too: `list_tools()` returns your tools unchanged,
+  since it cannot tell who is asking, and `trace()` and `annotate()` send
+  nothing for a caller Baton is off for.
 
 ## 1.3.6: a call end too large to send arrives without its result
 

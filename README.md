@@ -252,7 +252,7 @@ To pick people by email, check the email in your `resolve_principal` hook and re
 
 Tell the people Baton is on for what it records. If you list your server in a directory, describe both modes to its reviewers: being off for a reviewer does not replace telling them.
 
-`default_off` is for `install_baton` and `create_baton`. `Client` and `AsyncClient` do not have it.
+On the library path, pass `default_off=True` to `Client` or `AsyncClient` and serve through `serve()`, with the caller's `principal`. `list_tools()` called directly returns your tools unchanged under `default_off`, because it cannot tell who is asking. `trace()` and `annotate()` send nothing for a caller Baton is off for.
 
 ## PII scrubbing
 
