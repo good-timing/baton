@@ -735,7 +735,8 @@ class _BatchSender:
         self.refusals = {}
 
     def pending(self) -> int:
-        return len(self.waiting) + len(self.in_flight)
+        with self.cond:
+            return len(self.waiting) + len(self.in_flight)
 
     # ---- called from the vendor's side ---------------------------------
 
